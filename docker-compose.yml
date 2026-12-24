@@ -25,5 +25,14 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
       retries: 20
+  rules-service:
+    build: ./rules_service
+    restart: unless-stopped
+    ports:
+      - 127.0.0.1:8001:8001
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 5s
+      retries: 10
 volumes:
   pgdata:

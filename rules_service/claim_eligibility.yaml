@@ -1,0 +1,19 @@
+# How much each plan covers.
+# "Unique" table: exactly ONE row must match the customer's plan.
+version: "1.0"
+
+coverage:
+  - id: COV-BASIC
+    tier: basic
+    limit: 100000
+    deductible: 5000
+
+  - id: COV-STANDARD
+    tier: standard
+    limit: 200000
+    deductible: 10000
+
+  - id: COV-PREMIUM
+    tier: premium
+    limit: 300000
+    deductible: 5000

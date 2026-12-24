@@ -1,0 +1,26 @@
+# When a claim must be checked by a human.
+# "Collect" table: ALL matching rows count. The strongest verdict wins.
+# op can be: ">"  "=="
+version: "1.0"
+
+rules:
+  - id: ESC-HIGH-AMOUNT
+    field: amount
+    op: ">"
+    value: 50000
+    verdict: ADJUSTER_REVIEW
+    reason: Amount is above the auto-approve limit
+
+  - id: ESC-DISPUTE
+    field: dispute
+    op: "=="
+    value: true
+    verdict: ADJUSTER_REVIEW
+    reason: Fault is disputed
+
+  - id: ESC-MANY-CLAIMS
+    field: past_claims
+    op: ">"
+    value: 2
+    verdict: SIU_FRAUD_HOLD
+    reason: More than 2 past claims
