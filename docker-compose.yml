@@ -34,5 +34,14 @@ services:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
       interval: 5s
       retries: 10
+  mock-apis:
+    build: ./mock_apis
+    restart: unless-stopped
+    ports:
+      - 127.0.0.1:8002:8002
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health')"]
+      interval: 5s
+      retries: 10
 volumes:
   pgdata:

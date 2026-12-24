@@ -1,5 +1,7 @@
 # Tests for the rules. Run with: uv run pytest
 
+from decimal import Decimal
+
 from fastapi.testclient import TestClient
 from hypothesis import given
 from hypothesis import strategies as st
@@ -11,7 +13,7 @@ from rules_service.engine import decide
 def test_small_clean_claim_is_fast_tracked():
     result = decide("premium", 18000, False, 0)
     assert result["verdict"] == "FAST_TRACK"
-    assert result["payout"] == 13000
+    assert result["payout"] == "13000"
 
 
 def test_amount_limit_edge():
@@ -26,11 +28,11 @@ def test_past_claims_edge():
 
 def test_deductible_edge():
     assert decide("basic", 5000, False, 0)["verdict"] == "ADJUSTER_REVIEW"
-    assert decide("basic", 5001, False, 0)["payout"] == 1
+    assert decide("basic", 5001, False, 0)["payout"] == "1"
 
 
 def test_payout_is_capped_at_the_limit():
-    assert decide("basic", 999999, False, 0)["payout"] == 95000
+    assert decide("basic", 999999, False, 0)["payout"] == "95000"
 
 
 def test_dispute_needs_a_human():
@@ -61,7 +63,7 @@ def test_fraud_hold_wins_over_review():
 def test_risky_claims_are_never_fast_tracked(tier, amount, dispute, past_claims):
     result = decide(tier, amount, dispute, past_claims)
 
-    assert result["payout"] >= 0
+    assert Decimal(result["payout"]) >= 0
     if amount > 50000 or dispute or past_claims > 2 or tier == "gold":
         assert result["verdict"] != "FAST_TRACK"
 

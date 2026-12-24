@@ -1,7 +1,7 @@
 # When a claim must be checked by a human.
 # "Collect" table: ALL matching rows count. The strongest verdict wins.
 # op can be: ">"  "=="
-version: "1.0"
+version: "1.2"
 
 rules:
   - id: ESC-HIGH-AMOUNT
@@ -23,4 +23,11 @@ rules:
     op: ">"
     value: 2
     verdict: SIU_FRAUD_HOLD
-    reason: More than 2 past claims
+    reason: More than 2 past claims in 12 months
+
+  - id: ESC-MISSING-DOCS
+    field: missing_documents
+    op: ">"
+    value: 0
+    verdict: ADJUSTER_REVIEW
+    reason: Some documents are missing

@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ClaimFlow</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 30px auto; padding: 0 15px; }
+    textarea { width: 100%; box-sizing: border-box; }
+    button { padding: 6px 14px; margin: 4px 4px 4px 0; cursor: pointer; }
+    .box { border: 1px solid #ccc; border-radius: 6px; padding: 12px; margin-top: 16px; }
+  </style>
+</head>
+<body>
+  <h1>ClaimFlow</h1>
+
+  <div class="box">
+    <h3>New claim</h3>
+    <textarea id="text" rows="3">Policy POL102. Rear-ended in Pune, bumper damaged. Estimate INR 185,000. Third party disputed fault.</textarea>
+    <button id="send">Send claim</button>
+    <ul id="progress"></ul>
+  </div>
+
+  <div class="box">
+    <h3>Claims</h3>
+    <div id="list"></div>
+  </div>
+
+  <div class="box" id="details" hidden></div>
+
+  <script>
+    // Make an element. textContent keeps claim text from being run as HTML.
+    function add(parent, tag, text) {
+      const element = document.createElement(tag);
+      element.textContent = text || "";
+      parent.appendChild(element);
+      return element;
+    }
+
+    async function loadList() {
+      const claims = await (await fetch("/claims")).json();
+      const list = document.getElementById("list");
+      list.replaceChildren();
+      for (const claim of claims) {
+        const button = add(list, "button", claim.claim_id + " - " + claim.status);
+        button.onclick = () => showClaim(claim.claim_id);
+      }
+    }
+
+    async function showClaim(id) {
+      const response = await fetch("/claims/" + id);
+      if (!response.ok) return;
+      const claim = await response.json();
+
+      const box = document.getElementById("details");
+      box.hidden = false;
+      box.replaceChildren();
+
+      add(box, "h3", "Claim " + claim.claim_id);
+      add(box, "p", claim.text).style.whiteSpace = "pre-wrap";
+
+      const facts = claim.extracted;
+      const rules = claim.rules;
+      add(box, "p", "Policy: " + (facts.policy_id || "?") + " | Claimed: INR " + (facts.amount || 0));
+      add(box, "p", "Missing documents: " + ((facts.missing_documents || []).join(", ") || "none"));
+      add(box, "p", "Coverage limit: INR " + (claim.policy.coverage_limit || "?"));
+      add(box, "p", "Policy note: " + (claim.policy.note || "none"));
+      add(box, "p", "Verdict: " + (rules.verdict || ""));
+      for (const reason of rules.reasons || []) add(box, "li", reason);
+      add(box, "p", "Rules used: " + (rules.rule_ids || []).join(", ") + " (version " + rules.rules_version + ")");
+
+      add(box, "h4", "Similar old claims");
+      if (claim.similar.length === 0) add(box, "p", "None yet");
+      for (const old of claim.similar) {
+        const result = old.approved ? "paid INR " + old.payout : "rejected";
+        add(box, "li", old.claim_id + ": " + old.summary + " - " + result + " (match " + old.score + ")");
+      }
+
+      if (claim.letter) {
+        add(box, "h4", "Letter");
+        add(box, "p", claim.letter).style.whiteSpace = "pre-wrap";
+      }
+
+      if (claim.waiting_for === "documents") {
+        add(box, "h4", "Documents from the customer");
+        const documents = add(box, "textarea");
+        add(box, "button", "Add documents").onclick = () =>
+          send(id, "documents", { documents: documents.value });
+      }
+
+      if (claim.waiting_for !== "decision") return;
+
+      add(box, "h4", "Your decision");
+      add(box, "span", "Payout INR ");
+      const payout = add(box, "input");
+      payout.type = "number";
+      payout.value = rules.payout;
+      add(box, "br");
+      add(box, "span", "Note (what is needed) ");
+      const note = add(box, "input");
+      add(box, "br");
+      add(box, "button", "Approve").onclick = () =>
+        send(id, "decision", { action: "approve", payout: Number(payout.value) });
+      add(box, "button", "Reject").onclick = () => send(id, "decision", { action: "reject" });
+      add(box, "button", "Ask for documents").onclick = () =>
+        send(id, "decision", { action: "request_info", note: note.value });
+    }
+
+    async function send(id, what, body) {
+      const response = await fetch("/claims/" + id + "/" + what, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      if (!response.ok) {
+        const error = await response.json();
+        alert(typeof error.detail === "string" ? error.detail : "Please check what you typed");
+        return;
+      }
+      await loadList();
+      await showClaim(id);
+    }
+
+    async function sendClaim() {
+      const progress = document.getElementById("progress");
+      progress.replaceChildren();
+
+      const response = await fetch("/claims", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: document.getElementById("text").value })
+      });
+      if (!response.ok) {
+        alert("The claim must be 1 to 2000 characters long");
+        return;
+      }
+
+      // Read the live updates as they arrive
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = "";
+      let claimId = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += value;
+        const parts = buffer.split("\n\n");
+        buffer = parts.pop();
+        for (const part of parts) {
+          const update = JSON.parse(part.replace("data: ", ""));
+          claimId = update.claim_id;
+          add(progress, "li", update.step.replaceAll("_", " "));
+        }
+      }
+      await loadList();
+      await showClaim(claimId);
+    }
+
+    document.getElementById("send").onclick = sendClaim;
+    loadList();
+  </script>
+</body>
+</html>
