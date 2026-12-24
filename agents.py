@@ -7,6 +7,7 @@
 
 import asyncio
 import re
+from datetime import date
 from decimal import Decimal
 
 import httpx
@@ -98,7 +99,7 @@ async def intake_agent(claim):
     except Exception as error:
         print("Intake failed:", repr(error))
         fields = {"policy_id": "", "amount": 0, "fault_disputed": False,
-                  "has_police_report": False, "incident": ""}
+                  "has_police_report": False, "incident": "", "incident_date": ""}
 
     # Check the AI's answer before using it
     policy_id = fields["policy_id"].strip().upper()
@@ -106,6 +107,11 @@ async def intake_agent(claim):
         policy_id = ""
     fields["policy_id"] = policy_id
     fields["amount"] = money(fields["amount"])
+
+    try:
+        fields["incident_date"] = date.fromisoformat(fields["incident_date"]).isoformat()
+    except ValueError:
+        fields["incident_date"] = ""
 
     missing = []
     if not policy_id:
@@ -149,10 +155,11 @@ async def policy_agent(claim, *, store: BaseStore):
         return {"past_claims": policy["past_claims"], "open_disputes": policy["open_disputes"]}
 
     try:
-        policy["note"] = await llm.policy_note([get_policy_details, get_claim_history], policy)
+        answer = await llm.policy_note([get_policy_details, get_claim_history], policy)
     except Exception as error:
         print("Policy note failed:", repr(error))
-        policy["note"] = ""
+        answer = {"note": "", "tools_used": [], "llm_calls": 0}
+    policy.update(answer)
 
     if claim["extracted"]["fault_disputed"]:
         await memory.set_dispute(store, policy_id, claim["claim_id"], True)
@@ -211,7 +218,10 @@ async def comms_agent(claim):
         text = llm.simple_letter(facts)
 
     channel = claim["policy"].get("contact_channel", "email")
-    await call_api("POST", NOTIFY_URL, {"claim_id": claim["claim_id"], "channel": channel, "message": text})
+    # If this step runs twice after a crash, the key stops a second message
+    key = f"{claim['claim_id']}:{facts['kind']}:{len(claim['messages'])}"
+    await call_api("POST", NOTIFY_URL,
+                   {"claim_id": claim["claim_id"], "channel": channel, "message": text, "key": key})
 
     return {"decision": decision, "letter": {"text": text}}
 

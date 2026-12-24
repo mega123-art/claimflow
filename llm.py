@@ -4,17 +4,30 @@
 # Without a key, simple "fake AI" code is used, and it says so.
 
 import os
+import re
 
 from anthropic import default_credentials
 from dotenv import load_dotenv
 from langchain.agents import create_agent
 from langchain.chat_models import init_chat_model
 from langchain_anthropic import ChatAnthropic
+from opentelemetry import trace
 from pydantic import BaseModel, Field
 
 from step1 import read_claim
 
 load_dotenv()
+
+tracer = trace.get_tracer("claimflow.llm")
+
+
+def record_usage(span, message):
+    """Put the model name and token counts on the trace. Never the claim text."""
+    usage = message.usage_metadata or {}
+    span.set_attribute("gen_ai.operation.name", "chat")
+    span.set_attribute("gen_ai.request.model", message.response_metadata.get("model_name", ""))
+    span.set_attribute("gen_ai.usage.input_tokens", usage.get("input_tokens", 0))
+    span.set_attribute("gen_ai.usage.output_tokens", usage.get("output_tokens", 0))
 
 # An empty "ANTHROPIC_API_KEY=" line in .env would hide the "ant auth login" sign-in
 if not os.getenv("ANTHROPIC_API_KEY"):
@@ -76,6 +89,7 @@ class ClaimFields(BaseModel):
     fault_disputed: bool = Field(description="True if someone disputes who was at fault")
     has_police_report: bool = Field(description="True only if a police report is attached or provided")
     incident: str = Field(description="One short line about the damage, without names or numbers")
+    incident_date: str = Field(description="Date of the incident as YYYY-MM-DD, or empty if not given")
 
 
 INTAKE_RULES = """You read insurance claims and fill in the fields.
@@ -89,17 +103,23 @@ async def extract_claim(messages):
 
     if provider() == "fake":
         found = read_claim({"text": text})
+        day = re.search(r"\d{4}-\d{2}-\d{2}", text)
         return {
             "policy_id": found["policy_id"],
             "amount": float(found["amount"]),
             "fault_disputed": found["dispute"],
             "has_police_report": "police report" in text.lower(),
             "incident": damage_words(text),
+            "incident_date": day.group() if day else "",
         }
 
-    model = get_model("fast").with_structured_output(ClaimFields, method="json_schema")
-    result = await model.ainvoke([("system", INTAKE_RULES), ("human", "<claim>\n" + text + "\n</claim>")])
-    return result.model_dump()
+    model = get_model("fast").with_structured_output(ClaimFields, method="json_schema", include_raw=True)
+    with tracer.start_as_current_span("chat intake") as span:
+        result = await model.ainvoke([("system", INTAKE_RULES), ("human", "<claim>\n" + text + "\n</claim>")])
+        record_usage(span, result["raw"])
+    if result["parsed"] is None:
+        raise ValueError("The AI answer did not match the form")
+    return result["parsed"].model_dump()
 
 
 # ---------- 2. Policy agent: look things up and write a note ----------
@@ -114,16 +134,27 @@ You do not approve or reject anything."""
 async def policy_note(tools, policy):
     """A small agent with two read-only tools."""
     if provider() == "fake":
-        if not policy:
-            return "No policy was found."
-        return f"{policy['tier']} plan, {policy['past_claims']} past claims."
+        note = f"{policy['tier']} plan, {policy['past_claims']} past claims."
+        return {"note": note, "tools_used": [tool.name for tool in tools], "llm_calls": 0}
 
     agent = create_agent(get_model("fast"), tools=tools, system_prompt=POLICY_RULES)
-    result = await agent.ainvoke(
-        {"messages": [("human", "Write the note for this claim.")]},
-        {"recursion_limit": 8},
-    )
-    return result["messages"][-1].text
+    with tracer.start_as_current_span("chat policy_agent"):
+        result = await agent.ainvoke(
+            {"messages": [("human", "Write the note for this claim.")]},
+            {"recursion_limit": 8},
+        )
+
+        tools_used = []
+        answers = [message for message in result["messages"] if message.type == "ai"]
+        for message in answers:
+            for call in message.tool_calls:
+                tools_used.append(call["name"])
+                with tracer.start_as_current_span("execute_tool " + call["name"]):
+                    pass
+            with tracer.start_as_current_span("chat") as child:
+                record_usage(child, message)
+
+    return {"note": result["messages"][-1].text, "tools_used": tools_used, "llm_calls": len(answers)}
 
 
 # ---------- 3. Comms: write the letter ----------
@@ -150,7 +181,9 @@ async def draft_letter(facts):
     for key, value in facts.items():
         lines.append(f"{key}: {value}")
 
-    result = await get_model("strong").ainvoke([("system", LETTER_RULES), ("human", "\n".join(lines))])
+    with tracer.start_as_current_span("chat comms") as span:
+        result = await get_model("strong").ainvoke([("system", LETTER_RULES), ("human", "\n".join(lines))])
+        record_usage(span, result)
     letter = result.text
 
     # Safety check: an approval letter must show the right amount

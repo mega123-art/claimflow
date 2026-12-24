@@ -6,6 +6,7 @@
 #   uv run python step2.py resume ID     continue a paused claim
 
 import asyncio
+import functools
 import selectors
 import sys
 import uuid
@@ -18,10 +19,13 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.store.postgres.aio import AsyncPostgresStore
 from langgraph.types import Command
+from opentelemetry import trace
+from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
 import agents
 import llm
 import memory
+from rules_service.tracing import setup_tracing
 from secure import encrypted_serializer
 from step1 import SAMPLE_CLAIMS
 
@@ -39,15 +43,42 @@ class Claim(TypedDict):
     letter: dict
 
 
+tracer = trace.get_tracer("claimflow")
+
+
+def start_tracing():
+    if setup_tracing("claimflow-agents"):
+        # Adds the trace id to calls to the other services
+        HTTPXClientInstrumentor().instrument()
+
+
+def claim_span(claim_id):
+    """The top entry of a trace. All steps of one run are listed under it."""
+    return tracer.start_as_current_span("invoke_agent ClaimFlow", attributes={
+        "gen_ai.operation.name": "invoke_agent",
+        "gen_ai.agent.name": "ClaimFlow",
+        "langfuse.session.id": claim_id,  # groups all runs of one claim
+    })
+
+
+def traced(name, worker):
+    """Wrap a worker so that it shows up in the trace."""
+    @functools.wraps(worker)
+    async def run(*args, **kwargs):
+        with tracer.start_as_current_span(name):
+            return await worker(*args, **kwargs)
+    return run
+
+
 def build_graph(checkpointer, store):
     graph = StateGraph(Claim)
 
     graph.add_node("supervisor", agents.supervisor)
-    graph.add_node("intake_agent", agents.intake_agent)
-    graph.add_node("policy_agent", agents.policy_agent)
-    graph.add_node("rules_check", agents.rules_check)
+    graph.add_node("intake_agent", traced("intake_agent", agents.intake_agent))
+    graph.add_node("policy_agent", traced("policy_agent", agents.policy_agent))
+    graph.add_node("rules_check", traced("rules_check", agents.rules_check))
     graph.add_node("human_review", agents.human_review)
-    graph.add_node("comms_agent", agents.comms_agent)
+    graph.add_node("comms_agent", traced("comms_agent", agents.comms_agent))
     graph.add_node("wait_for_documents", agents.wait_for_documents)
 
     workers = ["intake_agent", "policy_agent", "rules_check", "human_review",
@@ -107,7 +138,8 @@ async def run_until_done(app, store, claim_id, start):
     """Run the claim, asking the human whenever it pauses."""
     config = config_for(claim_id)
     if start is not None:
-        await app.ainvoke(start, config)
+        with claim_span(claim_id):
+            await app.ainvoke(start, config)
 
     while True:
         saved = await app.aget_state(config)
@@ -134,6 +166,7 @@ async def run_until_done(app, store, claim_id, start):
 
 
 async def main():
+    start_tracing()
     print("AI:", "FAKE AI (no API key in .env)" if llm.provider() == "fake" else llm.provider())
     database_url = dotenv_values(".env")["DATABASE_URL"]
     index = {"dims": memory.EMBED_SIZE, "embed": memory.embed}

@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+import time
 import uuid
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -39,6 +40,7 @@ decision_lock = asyncio.Lock()
 @asynccontextmanager
 async def lifespan(web):
     """Open the database when the server starts, close it when it stops."""
+    step2.start_tracing()
     pool = AsyncConnectionPool(
         dotenv_values(".env")["DATABASE_URL"],
         kwargs={"autocommit": True, "row_factory": dict_row, "prepare_threshold": 0},
@@ -70,6 +72,7 @@ class Decision(BaseModel):
     action: str = Field(pattern="^(approve|reject|request_info)$")
     payout: Decimal = Field(default=0, ge=0, decimal_places=2)
     note: str = Field(default="", max_length=500)
+    adjuster: str = Field(default="adjuster", max_length=60)  # no login yet
 
 
 class Documents(BaseModel):
@@ -97,7 +100,7 @@ async def set_status(claim_id):
         status = "waiting for " + waiting_for(saved)
     elif saved.next or not saved.values.get("letter"):
         status = "failed"
-    await app_parts["store"].aput(("claims",), claim_id, {"status": status}, index=False)
+    await app_parts["store"].aput(("claims",), claim_id, {"status": status, "since": time.time()}, index=False)
     return status
 
 
@@ -119,10 +122,11 @@ async def run_claim(claim_id, text):
 
     try:
         start = step2.start_state(claim_id, text)
-        async for update in graph.astream(start, step2.config_for(claim_id), stream_mode="updates"):
-            for step_name in update:
-                if step_name not in ["supervisor", "__interrupt__"]:
-                    yield message({"step": step_name, "claim_id": claim_id})
+        with step2.claim_span(claim_id):
+            async for update in graph.astream(start, step2.config_for(claim_id), stream_mode="updates"):
+                for step_name in update:
+                    if step_name not in ["supervisor", "__interrupt__"]:
+                        yield message({"step": step_name, "claim_id": claim_id})
         status = await set_status(claim_id)
     except Exception as error:
         print("Claim failed:", claim_id, repr(error))
@@ -190,7 +194,15 @@ async def decide_claim(claim_id: str, body: Decision, background: BackgroundTask
             raise HTTPException(422, "The payout cannot be more than the claimed amount")
 
         answer = {"action": body.action, "payout": str(payout), "note": body.note}
-        await app_parts["graph"].ainvoke(Command(resume=answer), step2.config_for(claim_id))
+        item = await app_parts["store"].aget(("claims",), claim_id)
+        with step2.claim_span(claim_id):
+            # Who decided, and how long the claim was waiting
+            with step2.tracer.start_as_current_span("human_review") as span:
+                span.set_attribute("review.adjuster", body.adjuster)
+                span.set_attribute("review.action", body.action)
+                if item:
+                    span.set_attribute("review.pause_seconds", time.time() - item.value.get("since", time.time()))
+            await app_parts["graph"].ainvoke(Command(resume=answer), step2.config_for(claim_id))
         await set_status(claim_id)
         background.add_task(remember, claim_id)
 
@@ -205,7 +217,8 @@ async def add_documents(claim_id: str, body: Documents, background: BackgroundTa
             raise HTTPException(409, "This claim is not waiting for documents")
 
         answer = {"documents": body.documents}
-        await app_parts["graph"].ainvoke(Command(resume=answer), step2.config_for(claim_id))
+        with step2.claim_span(claim_id):
+            await app_parts["graph"].ainvoke(Command(resume=answer), step2.config_for(claim_id))
         await set_status(claim_id)
         background.add_task(remember, claim_id)
 

@@ -22,6 +22,7 @@ class Notification(BaseModel):
     claim_id: str
     channel: str
     message: str
+    key: str  # the same key is only sent once
 
 
 @app.get("/health")
@@ -38,6 +39,9 @@ def get_policy(policy_id: str):
 
 @app.post("/notify")
 def notify(body: Notification):
+    for old in SENT:
+        if old["key"] == body.key:
+            return {"sent": False, "duplicate": True}
     SENT.append(body.model_dump())
     print("NOTIFY", body.channel, body.claim_id)
     return {"sent": True}

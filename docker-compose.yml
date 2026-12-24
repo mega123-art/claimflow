@@ -27,6 +27,11 @@ services:
       retries: 20
   rules-service:
     build: ./rules_service
+    environment:
+      # The container reaches Langfuse on your PC through this name
+      LANGFUSE_HOST: http://host.docker.internal:3000
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
     restart: unless-stopped
     ports:
       - 127.0.0.1:8001:8001
